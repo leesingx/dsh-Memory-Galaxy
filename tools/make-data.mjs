@@ -4,6 +4,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 
+import { DatabaseSync as __DatabaseSync } from 'node:sqlite';
+const sqliteModule = { DatabaseSync: __DatabaseSync };
 const HERE = path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
 const QB = process.env.QB_DIR || path.join(HERE, '..', '..', 'qq-bridge');
 const OUT = process.argv[2] || path.join(HERE, 'data', 'galaxy.json');
@@ -63,7 +65,93 @@ function readDiaries() {
   return out;
 }
 
-const entries = readIndex().filter((e) => e && (e.summary || e.title));
+
+// ---- 本地记忆库（两条都接）：D:/dsh/memory/memory.db 的 l1_records + graph_nodes，D:/dsh/memory-brain/home/data/memory.db 的 memories ----
+const LOCAL_DBS = (process.env.LOCAL_MEMORY_DBS || 'D:/dsh/memory/memory.db,D:/dsh/memory-brain/home/data/memory.db').split(',');
+function pick(cols, names) { return names.find((n) => cols.includes(n)); }
+function openDb(p) {
+  try {
+    const { DatabaseSync } = require_sqlite();
+    return new DatabaseSync(p, { readOnly: true });
+  } catch { return undefined; }
+}
+function require_sqlite() { return globalThis.__sqlite ?? (globalThis.__sqlite = sqliteModule); }
+function colInfo(db, table) {
+  try { return db.prepare('SELECT * FROM pragma_table_info(?)').all(table).map((r) => r.name); } catch { return []; }
+}
+function readLocalMemory() {
+  const out = [];
+  for (const p of LOCAL_DBS) {
+    if (!fs.existsSync(p)) continue;
+    const db = openDb(p);
+    if (!db) continue;
+    try {
+      if (p.endsWith('/memory/memory.db') || p.endsWith('\\memory\\memory.db')) {
+        const cols = colInfo(db, 'l1_records');
+        if (cols.length) {
+          const text = pick(cols, ['content', 'text', 'summary']);
+          const time = pick(cols, ['timestamp_start', 'created_time', 'updated_time', 'timestamp_str']);
+          const id = pick(cols, ['record_id', 'id']);
+          const type = pick(cols, ['type']);
+          const prio = pick(cols, ['priority']);
+          const rows = db.prepare('SELECT * FROM l1_records').all();
+          for (const r of rows) {
+            const body = String(r[text] ?? '');
+            if (body.length < 8) continue;
+            const raw = String(r[type] ?? 'fact');
+            const kind = /user|person|identity/i.test(raw) ? 'fact'
+              : /prefer|taboo|like/i.test(raw) ? 'preference'
+              : /plan|todo/i.test(raw) ? 'plan'
+              : /lesson|conclusion/i.test(raw) ? 'lesson'
+              : /topic|scene/i.test(raw) ? 'topic' : 'fact';
+            out.push({
+              source: 'local', id: String(r[id] ?? body.slice(0, 24)), kind,
+              title: body.replace(/^[^：:]{1,8}[：:]/, '').slice(0, 36),
+              text: body.slice(0, 400),
+              weight: Math.max(1, Math.min(4, Math.round((Number(r[prio]) || 60) / 25))),
+              at: Date.parse(r[time] ?? '') || now, lastHitAt: 0, pin: false,
+            });
+          }
+        }
+        const gcols = colInfo(db, 'graph_nodes');
+        if (gcols.length) {
+          for (const r of db.prepare('SELECT * FROM graph_nodes').all()) {
+            const body = String(r.current_state ?? '');
+            if (body.length < 8) continue;
+            const stamp = /^node_(\d{13})/.exec(String(r.node_id ?? ''));
+            out.push({
+              source: 'local', id: String(r.node_id ?? body.slice(0, 24)), kind: 'fact',
+              title: String(r.name ?? body.slice(0, 36)).slice(0, 36), text: body.slice(0, 400),
+              weight: 3, at: stamp ? Number(stamp[1]) : now, lastHitAt: 0, pin: false,
+            });
+          }
+        }
+      }
+      else {
+        const cols = colInfo(db, 'memories');
+        const text = pick(cols, ['content', 'text', 'summary', 'value', 'fact']);
+        if (!cols.length || !text) continue;
+        const time = pick(cols, ['created_at', 'createdAt', 'timestamp_start', 'ts', 'at']);
+        const id = pick(cols, ['id', 'memory_id', 'key']);
+        const cat = pick(cols, ['category', 'type', 'kind', 'topic']);
+        for (const r of db.prepare('SELECT * FROM memories').all()) {
+          const body = String(r[text] ?? '');
+          if (body.length < 8) continue;
+          const raw = String(r[cat] ?? 'fact');
+          out.push({
+            source: 'local', id: String(r[id] ?? body.slice(0, 24)), kind: KIND[raw] || 'fact',
+            title: body.slice(0, 36), text: body.slice(0, 400),
+            weight: 2, at: Date.parse(r[time] ?? '') || now, lastHitAt: 0, pin: false,
+          });
+        }
+      }
+    } catch (e) { console.error('local memory', p, e.message); }
+    finally { try { db.close(); } catch {} }
+  }
+  return out;
+}
+
+const entries = [...readIndex(), ...readLocalMemory()].filter((e) => e && (e.summary || e.title || e.text));
 const diaries = readDiaries();
 
 const stars = [];
